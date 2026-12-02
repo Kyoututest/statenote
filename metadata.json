@@ -1,0 +1,6 @@
+{
+  "name": "SlateNote",
+  "description": "A dark-mode-first GoodNotes-inspired digital notebook and PDF annotation app with customizable paper sheets, ink pens, and PDF import/edit/export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

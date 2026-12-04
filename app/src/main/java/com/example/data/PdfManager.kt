@@ -130,8 +130,8 @@ class PdfManager(private val context: Context) {
                         if (pdfPageIndex !in 0 until renderer.pageCount) return@runCatching null
                         renderer.openPage(pdfPageIndex).use { page ->
                             val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                            val bmpW = targetWidth.coerceIn(120, 2200)
-                            val bmpH = (bmpW * aspect).toInt().coerceIn(120, 4400)
+                            val bmpW = targetWidth.coerceIn(120, 3200)
+                            val bmpH = (bmpW * aspect).toInt().coerceIn(120, 6400)
                             val rawBitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
                             rawBitmap.eraseColor(Color.WHITE)
                             page.render(rawBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)

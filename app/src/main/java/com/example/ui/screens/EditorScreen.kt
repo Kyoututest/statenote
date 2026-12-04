@@ -6,6 +6,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,6 +63,8 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Title
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,12 +85,15 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,15 +104,19 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
 import com.example.R
 import com.example.model.PaperPresets
@@ -120,7 +136,9 @@ import com.example.ui.components.PageOverviewSheet
 import com.example.ui.components.PaperSettingsBottomSheet
 import com.example.ui.viewmodel.EditorUiState
 import com.example.ui.viewmodel.EditorViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -134,6 +152,7 @@ fun EditorScreen(
     onNavigateBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showPageGrid by remember { mutableStateOf(false) }
@@ -207,28 +226,38 @@ fun EditorScreen(
     val currentPage = uiState.currentPage
     val notebook = uiState.notebook
 
+    // Zoom & Pan state (reset softly on page change or tap zoom reset)
+    var zoom by remember(currentPage?.id) { mutableFloatStateOf(1f) }
+    var panOffset by remember(currentPage?.id) { mutableStateOf(Offset.Zero) }
+    var zoomAnimJob by remember(currentPage?.id) { mutableStateOf<Job?>(null) }
+
+    val highResPdfRequested by remember(currentPage?.id) {
+        derivedStateOf { zoom >= 2.5f }
+    }
+
     // Render cached PDF background bitmap if the current page is an imported PDF page
     var currentPdfBitmap by remember(currentPage?.id, uiState.invertPdfColors) {
         mutableStateOf<Bitmap?>(null)
     }
-    LaunchedEffect(currentPage?.pdfFilePath, currentPage?.pdfPageIndex, uiState.invertPdfColors) {
+    LaunchedEffect(
+        currentPage?.pdfFilePath,
+        currentPage?.pdfPageIndex,
+        uiState.invertPdfColors,
+        highResPdfRequested
+    ) {
         val path = currentPage?.pdfFilePath
         val pdfIdx = currentPage?.pdfPageIndex ?: -1
         currentPdfBitmap = if (path != null && pdfIdx >= 0) {
             viewModel.pdfManager.renderPdfPageBitmap(
                 pdfFilePath = path,
                 pdfPageIndex = pdfIdx,
-                targetWidth = 1400,
+                targetWidth = if (highResPdfRequested) 2800 else 1400,
                 invertColors = uiState.invertPdfColors
             )
         } else {
             null
         }
     }
-
-    // Zoom & Pan state (reset softly on page change or tap zoom reset)
-    var zoom by remember(currentPage?.id) { mutableFloatStateOf(1f) }
-    var panOffset by remember(currentPage?.id) { mutableStateOf(Offset.Zero) }
 
     // Active drawing transient state
     var activeStroke by remember(currentPage?.id) { mutableStateOf<StrokeItem?>(null) }
@@ -561,103 +590,7 @@ fun EditorScreen(
                 }
             }
 
-            // Optional Popover Sub-Bars (Pen Style / Shape Kind / Lasso Actions)
-            AnimatedVisibility(visible = showPenOptions) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    tonalElevation = 4.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("ペン種別:", style = MaterialTheme.typography.labelLarge)
-                            PenStyle.entries.forEach { style ->
-                                FilterChip(
-                                    selected = uiState.penStyle == style,
-                                    onClick = { viewModel.selectPenStyle(style) },
-                                    label = { Text(style.label) }
-                                )
-                            }
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("太さ ${uiState.penWidth.toInt()}px", style = MaterialTheme.typography.labelMedium)
-                            Spacer(Modifier.width(12.dp))
-                            Slider(
-                                value = uiState.penWidth,
-                                onValueChange = viewModel::setStrokeWidth,
-                                valueRange = 1.5f..28f,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = showShapeOptions) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    tonalElevation = 4.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("図形:", style = MaterialTheme.typography.labelLarge)
-                        ShapeKind.entries.forEach { kind ->
-                            FilterChip(
-                                selected = uiState.shapeKind == kind,
-                                onClick = {
-                                    viewModel.selectShapeKind(kind)
-                                    showShapeOptions = false
-                                },
-                                label = { Text(kind.label) }
-                            )
-                        }
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = !uiState.selection.isEmpty) {
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("選択中: ドラッグで移動できます", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { showColorPicker = true }) {
-                                Icon(Icons.Default.ColorLens, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("色変更")
-                            }
-                            TextButton(onClick = viewModel::deleteSelectedItems) {
-                                Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("削除", color = MaterialTheme.colorScheme.error)
-                            }
-                            IconButton(onClick = viewModel::clearSelection) {
-                                Icon(Icons.Default.Close, contentDescription = "選択解除")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Main Interactive Sheet Canvas Area
+            // 3. Main Interactive Sheet Canvas Area (kept at constant size even when popovers open)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -677,63 +610,164 @@ fun EditorScreen(
                         availW / currentPage.pageWidth.coerceAtLeast(1f),
                         availH / currentPage.pageHeight.coerceAtLeast(1f)
                     )
-                    val basePageW = currentPage.pageWidth * fitScale
-                    val basePageH = currentPage.pageHeight * fitScale
-                    val basePageWdp = with(density) { basePageW.toDp() }
-                    val basePageHdp = with(density) { basePageH.toDp() }
+                    val basePageWdp = with(density) { (currentPage.pageWidth * fitScale).toDp() }
+                    val basePageHdp = with(density) { (currentPage.pageHeight * fitScale).toDp() }
+                    val basePageW = with(density) { basePageWdp.toPx() }
+                    val basePageH = with(density) { basePageHdp.toPx() }
 
-                    // Helper to convert container pointer Offset -> page space (0..pageWidth, 0..pageHeight)
-                    val containerW = with(density) { maxWidth.toPx() }
-                    val containerH = with(density) { maxHeight.toPx() }
+                    var canvasContainerSize by remember { mutableStateOf(IntSize.Zero) }
+
+                    // Latest state holders so pointerInput never restarts on penWidth/color/tool/size changes
+                    val latestPage by rememberUpdatedState(currentPage)
+                    val latestToolMode by rememberUpdatedState(uiState.toolMode)
+                    val latestPenColor by rememberUpdatedState(uiState.penColorHex)
+                    val latestPenWidth by rememberUpdatedState(uiState.penWidth)
+                    val latestPenStyle by rememberUpdatedState(uiState.penStyle)
+                    val latestHlColor by rememberUpdatedState(uiState.highlighterColorHex)
+                    val latestHlWidth by rememberUpdatedState(uiState.highlighterWidth)
+                    val latestShapeKind by rememberUpdatedState(uiState.shapeKind)
+                    val latestSelection by rememberUpdatedState(uiState.selection)
+                    val latestTexts by rememberUpdatedState(uiState.activeContent.texts)
+                    val latestFitScale by rememberUpdatedState(fitScale)
+                    val latestBasePageW by rememberUpdatedState(basePageW)
+                    val latestBasePageH by rememberUpdatedState(basePageH)
+                    val latestContainerSize by rememberUpdatedState(canvasContainerSize)
+
+                    fun currentContainerW(): Float =
+                        if (latestContainerSize.width > 0) latestContainerSize.width.toFloat()
+                        else with(density) { maxWidth.toPx() }
+
+                    fun currentContainerH(): Float =
+                        if (latestContainerSize.height > 0) latestContainerSize.height.toFloat()
+                        else with(density) { maxHeight.toPx() }
 
                     fun toPagePoint(containerPos: Offset): StrokePoint {
-                        val centerX = containerW * 0.5f
-                        val centerY = containerH * 0.5f
-                        val unzoomedX = (containerPos.x - centerX - panOffset.x) / zoom + basePageW * 0.5f
-                        val unzoomedY = (containerPos.y - centerY - panOffset.y) / zoom + basePageH * 0.5f
-                        val px = (unzoomedX / fitScale).coerceIn(0f, currentPage.pageWidth)
-                        val py = (unzoomedY / fitScale).coerceIn(0f, currentPage.pageHeight)
-                        return StrokePoint(px, py)
+                        return CanvasViewportMath.screenToPagePoint(
+                            containerPos = containerPos,
+                            zoom = zoom,
+                            panOffset = panOffset,
+                            containerWidth = currentContainerW(),
+                            containerHeight = currentContainerH(),
+                            basePageWidth = latestBasePageW,
+                            basePageHeight = latestBasePageH,
+                            fitScale = latestFitScale,
+                            pageWidth = latestPage.pageWidth,
+                            pageHeight = latestPage.pageHeight
+                        )
+                    }
+
+                    fun applyPinchAndPan(zoomChange: Float, panChange: Offset, centroid: Offset) {
+                        if (zoomChange.isNaN() || zoomChange <= 0f ||
+                            panChange.x.isNaN() || panChange.y.isNaN() ||
+                            centroid.x.isNaN() || centroid.y.isNaN()
+                        ) return
+                        val cw = currentContainerW()
+                        val ch = currentContainerH()
+                        val center = Offset(cw * 0.5f, ch * 0.5f)
+                        val oldZoom = zoom
+                        val nextZoom = (oldZoom * zoomChange).coerceIn(
+                            CanvasViewportMath.MIN_ZOOM,
+                            CanvasViewportMath.MAX_ZOOM
+                        )
+                        val zoomRatio = if (oldZoom > 0f) nextZoom / oldZoom else 1f
+                        val rawPan = panOffset + panChange + (centroid - center - panOffset) * (1f - zoomRatio)
+                        panOffset = CanvasViewportMath.clampPanOffset(
+                            rawPan = rawPan,
+                            zoom = nextZoom,
+                            basePageWidth = latestBasePageW,
+                            basePageHeight = latestBasePageH,
+                            viewportWidth = cw,
+                            viewportHeight = ch
+                        )
+                        zoom = nextZoom
+                    }
+
+                    suspend fun AwaitPointerEventScope.runPinchZoomLoop() {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.none { it.pressed }) break
+                            if (ev.changes.count { it.pressed } >= 2) {
+                                applyPinchAndPan(
+                                    zoomChange = ev.calculateZoom(),
+                                    panChange = ev.calculatePan(),
+                                    centroid = ev.calculateCentroid(useCurrent = false)
+                                )
+                                ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                            }
+                        }
+                    }
+
+                    fun animateZoomTo(targetZoom: Float, resetPan: Boolean = false) {
+                        zoomAnimJob?.cancel()
+                        val startZoom = zoom
+                        val startPan = panOffset
+                        val clampedTarget = targetZoom.coerceIn(
+                            CanvasViewportMath.MIN_ZOOM,
+                            CanvasViewportMath.MAX_ZOOM
+                        )
+                        val cw = currentContainerW()
+                        val ch = currentContainerH()
+                        val targetPan = if (resetPan) {
+                            Offset.Zero
+                        } else {
+                            val ratio = if (startZoom > 0f) clampedTarget / startZoom else 1f
+                            CanvasViewportMath.clampPanOffset(
+                                rawPan = startPan * ratio,
+                                zoom = clampedTarget,
+                                basePageWidth = latestBasePageW,
+                                basePageHeight = latestBasePageH,
+                                viewportWidth = cw,
+                                viewportHeight = ch
+                            )
+                        }
+                        zoomAnimJob = coroutineScope.launch {
+                            animate(
+                                initialValue = 0f,
+                                targetValue = 1f,
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                            ) { fraction, _ ->
+                                val z = startZoom + (clampedTarget - startZoom) * fraction
+                                val rawP = Offset(
+                                    x = startPan.x + (targetPan.x - startPan.x) * fraction,
+                                    y = startPan.y + (targetPan.y - startPan.y) * fraction
+                                )
+                                zoom = z
+                                panOffset = CanvasViewportMath.clampPanOffset(
+                                    rawPan = rawP,
+                                    zoom = z,
+                                    basePageWidth = latestBasePageW,
+                                    basePageHeight = latestBasePageH,
+                                    viewportWidth = cw,
+                                    viewportHeight = ch
+                                )
+                            }
+                        }
                     }
 
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .pointerInput(
-                                currentPage.id,
-                                uiState.toolMode,
-                                uiState.penColorHex,
-                                uiState.penWidth,
-                                uiState.penStyle,
-                                uiState.highlighterColorHex,
-                                uiState.highlighterWidth,
-                                uiState.shapeKind,
-                                uiState.selection
-                            ) {
+                            .onSizeChanged { canvasContainerSize = it }
+                            .pointerInput(currentPage.id) {
                                 awaitPointerEventScope {
                                     while (true) {
                                         val firstEvent = awaitPointerEvent()
                                         val pressed = firstEvent.changes.filter { it.pressed }
                                         if (pressed.isEmpty()) continue
 
+                                        zoomAnimJob?.cancel()
+
                                         if (pressed.size >= 2) {
-                                            // Two-finger pinch zoom & pan
                                             activeStroke = null
                                             activeShape = null
                                             lassoLoop = emptyList()
-                                            while (true) {
-                                                val ev = awaitPointerEvent()
-                                                if (ev.changes.none { it.pressed }) break
-                                                if (ev.changes.count { it.pressed } >= 2) {
-                                                    val zoomChange = ev.calculateZoom()
-                                                    val panChange = ev.calculatePan()
-                                                    val nextZoom = (zoom * zoomChange).coerceIn(0.6f, 4.0f)
-                                                    val centroid = ev.calculateCentroid(useCurrent = false)
-                                                    zoom = nextZoom
-                                                    panOffset += panChange
-                                                    ev.changes.forEach { if (it.positionChanged()) it.consume() }
-                                                }
-                                            }
+                                            applyPinchAndPan(
+                                                zoomChange = firstEvent.calculateZoom(),
+                                                panChange = firstEvent.calculatePan(),
+                                                centroid = firstEvent.calculateCentroid(useCurrent = false)
+                                            )
+                                            firstEvent.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            runPinchZoomLoop()
                                             continue
                                         }
 
@@ -744,19 +778,27 @@ fun EditorScreen(
                                         var lastDragPt = startPt
                                         var totalMovePx = 0f
 
-                                        when (uiState.toolMode) {
+                                        when (latestToolMode) {
                                             ToolMode.PAN -> {
                                                 while (true) {
                                                     val ev = awaitPointerEvent()
                                                     if (ev.changes.none { it.pressed }) break
                                                     if (ev.changes.count { it.pressed } >= 2) {
-                                                        val z = ev.calculateZoom()
-                                                        val p = ev.calculatePan()
-                                                        zoom = (zoom * z).coerceIn(0.6f, 4.0f)
-                                                        panOffset += p
+                                                        applyPinchAndPan(
+                                                            zoomChange = ev.calculateZoom(),
+                                                            panChange = ev.calculatePan(),
+                                                            centroid = ev.calculateCentroid(useCurrent = false)
+                                                        )
                                                     } else {
                                                         val p = ev.calculatePan()
-                                                        panOffset += p
+                                                        panOffset = CanvasViewportMath.clampPanOffset(
+                                                            rawPan = panOffset + p,
+                                                            zoom = zoom,
+                                                            basePageWidth = latestBasePageW,
+                                                            basePageHeight = latestBasePageH,
+                                                            viewportWidth = currentContainerW(),
+                                                            viewportHeight = currentContainerH()
+                                                        )
                                                     }
                                                     ev.changes.forEach { if (it.positionChanged()) it.consume() }
                                                 }
@@ -765,6 +807,11 @@ fun EditorScreen(
                                             ToolMode.TEXT -> {
                                                 while (true) {
                                                     val ev = awaitPointerEvent()
+                                                    if (ev.changes.count { it.pressed } >= 2) {
+                                                        multiTouchInterrupted = true
+                                                        runPinchZoomLoop()
+                                                        break
+                                                    }
                                                     if (ev.changes.none { it.pressed }) break
                                                     val cur = ev.changes.firstOrNull()?.position ?: startPos
                                                     totalMovePx += hypot(
@@ -772,30 +819,30 @@ fun EditorScreen(
                                                         (cur.y - startPos.y).toDouble()
                                                     ).toFloat()
                                                 }
-                                                if (totalMovePx < 24f) {
-                                                    val hit = uiState.activeContent.texts.lastOrNull { tb ->
+                                                if (!multiTouchInterrupted && totalMovePx < 24f) {
+                                                    val hit = latestTexts.lastOrNull { tb ->
                                                         startPt.x in (tb.x - 20f)..(tb.x + tb.width + 20f) &&
                                                             startPt.y in (tb.y - 20f)..(tb.y + tb.fontSize * 3.5f)
                                                     }
                                                     editingTextBox = hit ?: TextBoxItem(
                                                         id = UUID.randomUUID().toString(),
                                                         text = "",
-                                                        x = startPt.x.coerceIn(40f, (currentPage.pageWidth - 360f).coerceAtLeast(40f)),
-                                                        y = startPt.y.coerceIn(40f, (currentPage.pageHeight - 120f).coerceAtLeast(40f)),
-                                                        colorHex = uiState.penColorHex
+                                                        x = startPt.x.coerceIn(40f, (latestPage.pageWidth - 360f).coerceAtLeast(40f)),
+                                                        y = startPt.y.coerceIn(40f, (latestPage.pageHeight - 120f).coerceAtLeast(40f)),
+                                                        colorHex = latestPenColor
                                                     )
                                                 }
                                             }
 
                                             ToolMode.PEN, ToolMode.HIGHLIGHTER -> {
-                                                val isHl = uiState.toolMode == ToolMode.HIGHLIGHTER
-                                                val strokeColor = if (isHl) uiState.highlighterColorHex else uiState.penColorHex
-                                                val strokeW = if (isHl) uiState.highlighterWidth else uiState.penWidth
+                                                val isHl = latestToolMode == ToolMode.HIGHLIGHTER
+                                                val strokeColor = if (isHl) latestHlColor else latestPenColor
+                                                val strokeW = if (isHl) latestHlWidth else latestPenWidth
                                                 val strokeAlpha = if (isHl) 0.36f else 1f
                                                 val points = mutableListOf(startPt)
                                                 activeStroke = StrokeItem(
                                                     isHighlighter = isHl,
-                                                    penStyle = uiState.penStyle,
+                                                    penStyle = latestPenStyle,
                                                     colorHex = strokeColor,
                                                     strokeWidth = strokeW,
                                                     alpha = strokeAlpha,
@@ -808,12 +855,20 @@ fun EditorScreen(
                                                     if (activeCount >= 2) {
                                                         multiTouchInterrupted = true
                                                         activeStroke = null
+                                                        applyPinchAndPan(
+                                                            zoomChange = ev.calculateZoom(),
+                                                            panChange = ev.calculatePan(),
+                                                            centroid = ev.calculateCentroid(useCurrent = false)
+                                                        )
+                                                        ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                                        runPinchZoomLoop()
                                                         break
                                                     }
                                                     val change = ev.changes.firstOrNull { it.pressed } ?: break
                                                     val pt = toPagePoint(change.position)
                                                     val last = points.last()
-                                                    if (hypot((pt.x - last.x).toDouble(), (pt.y - last.y).toDouble()) >= 2.2) {
+                                                    val minStep = (1.6 / zoom.coerceAtLeast(1f)).coerceAtLeast(0.25)
+                                                    if (hypot((pt.x - last.x).toDouble(), (pt.y - last.y).toDouble()) >= minStep) {
                                                         points.add(pt)
                                                         activeStroke = activeStroke?.copy(points = points.toList())
                                                     }
@@ -826,14 +881,15 @@ fun EditorScreen(
                                             }
 
                                             ToolMode.ERASER -> {
-                                                val erasedPts = mutableListOf(startPt)
                                                 viewModel.eraseAtPoints(listOf(startPt))
                                                 while (true) {
                                                     val ev = awaitPointerEvent()
-                                                    if (ev.changes.count { it.pressed } >= 2) break
+                                                    if (ev.changes.count { it.pressed } >= 2) {
+                                                        runPinchZoomLoop()
+                                                        break
+                                                    }
                                                     val change = ev.changes.firstOrNull { it.pressed } ?: break
                                                     val pt = toPagePoint(change.position)
-                                                    erasedPts.add(pt)
                                                     viewModel.eraseAtPoints(listOf(pt))
                                                     change.consume()
                                                 }
@@ -841,19 +897,20 @@ fun EditorScreen(
 
                                             ToolMode.SHAPE -> {
                                                 activeShape = ShapeItem(
-                                                    kind = uiState.shapeKind,
+                                                    kind = latestShapeKind,
                                                     startX = startPt.x,
                                                     startY = startPt.y,
                                                     endX = startPt.x,
                                                     endY = startPt.y,
-                                                    colorHex = uiState.penColorHex,
-                                                    strokeWidth = uiState.penWidth
+                                                    colorHex = latestPenColor,
+                                                    strokeWidth = latestPenWidth
                                                 )
                                                 while (true) {
                                                     val ev = awaitPointerEvent()
                                                     if (ev.changes.count { it.pressed } >= 2) {
                                                         multiTouchInterrupted = true
                                                         activeShape = null
+                                                        runPinchZoomLoop()
                                                         break
                                                     }
                                                     val change = ev.changes.firstOrNull { it.pressed } ?: break
@@ -868,13 +925,15 @@ fun EditorScreen(
                                             }
 
                                             ToolMode.LASSO -> {
-                                                val hasSelection = !uiState.selection.isEmpty
+                                                val hasSelection = !latestSelection.isEmpty
                                                 if (hasSelection) {
-                                                    // Check if user is dragging existing selection
                                                     var snapTaken = false
                                                     while (true) {
                                                         val ev = awaitPointerEvent()
-                                                        if (ev.changes.count { it.pressed } >= 2) break
+                                                        if (ev.changes.count { it.pressed } >= 2) {
+                                                            runPinchZoomLoop()
+                                                            break
+                                                        }
                                                         val change = ev.changes.firstOrNull { it.pressed } ?: break
                                                         val pt = toPagePoint(change.position)
                                                         val dx = pt.x - lastDragPt.x
@@ -901,6 +960,7 @@ fun EditorScreen(
                                                         if (ev.changes.count { it.pressed } >= 2) {
                                                             multiTouchInterrupted = true
                                                             lassoLoop = emptyList()
+                                                            runPinchZoomLoop()
                                                             break
                                                         }
                                                         val change = ev.changes.firstOrNull { it.pressed } ?: break
@@ -920,7 +980,10 @@ fun EditorScreen(
                                                 laserPoints.add(LaserPoint(startPt.x, startPt.y, System.currentTimeMillis()))
                                                 while (true) {
                                                     val ev = awaitPointerEvent()
-                                                    if (ev.changes.count { it.pressed } >= 2) break
+                                                    if (ev.changes.count { it.pressed } >= 2) {
+                                                        runPinchZoomLoop()
+                                                        break
+                                                    }
                                                     val change = ev.changes.firstOrNull { it.pressed } ?: break
                                                     val pt = toPagePoint(change.position)
                                                     laserPoints.add(LaserPoint(pt.x, pt.y, System.currentTimeMillis()))
@@ -937,10 +1000,12 @@ fun EditorScreen(
                             modifier = Modifier
                                 .size(width = basePageWdp, height = basePageHdp)
                                 .graphicsLayer {
-                                    scaleX = zoom
-                                    scaleY = zoom
-                                    translationX = panOffset.x
-                                    translationY = panOffset.y
+                                    val z = zoom
+                                    val p = panOffset
+                                    scaleX = z
+                                    scaleY = z
+                                    translationX = p.x
+                                    translationY = p.y
                                 }
                                 .shadow(12.dp, RoundedCornerShape(4.dp))
                                 .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
@@ -960,6 +1025,134 @@ fun EditorScreen(
                                 laserNowMs = laserNowMs,
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+                    }
+
+                    // Floating Popover Overlays (Pen Style / Shape Kind / Lasso Actions)
+                    // Placed inside the canvas Box so opening/closing never shifts or resizes the page
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .zIndex(2f)
+                    ) {
+                        AnimatedVisibility(
+                            visible = showPenOptions,
+                            enter = fadeIn() + slideInVertically { -it / 2 },
+                            exit = fadeOut() + slideOutVertically { -it / 2 }
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.96f),
+                                tonalElevation = 6.dp,
+                                shadowElevation = 8.dp,
+                                shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("ペン種別:", style = MaterialTheme.typography.labelLarge)
+                                        PenStyle.entries.forEach { style ->
+                                            FilterChip(
+                                                selected = uiState.penStyle == style,
+                                                onClick = { viewModel.selectPenStyle(style) },
+                                                label = { Text(style.label) }
+                                            )
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        IconButton(
+                                            onClick = { showPenOptions = false },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "閉じる", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("太さ ${uiState.penWidth.toInt()}px", style = MaterialTheme.typography.labelMedium)
+                                        Spacer(Modifier.width(12.dp))
+                                        Slider(
+                                            value = uiState.penWidth,
+                                            onValueChange = viewModel::setStrokeWidth,
+                                            valueRange = 1.5f..28f,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showShapeOptions,
+                            enter = fadeIn() + slideInVertically { -it / 2 },
+                            exit = fadeOut() + slideOutVertically { -it / 2 }
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.96f),
+                                tonalElevation = 6.dp,
+                                shadowElevation = 8.dp,
+                                shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("図形:", style = MaterialTheme.typography.labelLarge)
+                                    ShapeKind.entries.forEach { kind ->
+                                        FilterChip(
+                                            selected = uiState.shapeKind == kind,
+                                            onClick = {
+                                                viewModel.selectShapeKind(kind)
+                                                showShapeOptions = false
+                                            },
+                                            label = { Text(kind.label) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = !uiState.selection.isEmpty,
+                            enter = fadeIn() + slideInVertically { -it / 2 },
+                            exit = fadeOut() + slideOutVertically { -it / 2 }
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f),
+                                shadowElevation = 6.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("選択中: ドラッグで移動できます", style = MaterialTheme.typography.labelLarge)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = { showColorPicker = true }) {
+                                            Icon(Icons.Default.ColorLens, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("色変更")
+                                        }
+                                        TextButton(onClick = viewModel::deleteSelectedItems) {
+                                            Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("削除", color = MaterialTheme.colorScheme.error)
+                                        }
+                                        IconButton(onClick = viewModel::clearSelection) {
+                                            Icon(Icons.Default.Close, contentDescription = "選択解除")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1004,27 +1197,66 @@ fun EditorScreen(
                             }
                         }
 
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                            shape = RoundedCornerShape(24.dp),
-                            tonalElevation = 4.dp,
-                            shadowElevation = 6.dp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(24.dp))
-                                .clickable {
-                                    zoom = 1f
-                                    panOffset = Offset.Zero
-                                }
-                                .testTag("reset_zoom_button")
-                        ) {
-                            Text(
-                                text = "${(zoom * 100).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                            )
-                        }
+                        ZoomControlPill(
+                            zoomProvider = { zoom },
+                            onZoomOut = {
+                                animateZoomTo((zoom / 1.35f).coerceAtLeast(CanvasViewportMath.MIN_ZOOM))
+                            },
+                            onResetZoom = {
+                                animateZoomTo(1f, resetPan = true)
+                            },
+                            onZoomIn = {
+                                val target = if (zoom >= 7.8f) CanvasViewportMath.MAX_ZOOM else zoom * 1.35f
+                                animateZoomTo(target.coerceAtMost(CanvasViewportMath.MAX_ZOOM))
+                            }
+                        )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomControlPill(
+    zoomProvider: () -> Float,
+    onZoomOut: () -> Unit,
+    onResetZoom: () -> Unit,
+    onZoomIn: () -> Unit
+) {
+    val currentZoom = zoomProvider()
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+        shape = RoundedCornerShape(24.dp),
+        tonalElevation = 4.dp,
+        shadowElevation = 6.dp
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        ) {
+            IconButton(
+                onClick = onZoomOut,
+                enabled = currentZoom > CanvasViewportMath.MIN_ZOOM + 0.01f,
+                modifier = Modifier.testTag("zoom_out_button")
+            ) {
+                Icon(Icons.Default.ZoomOut, contentDescription = "縮小")
+            }
+            Text(
+                text = "${(currentZoom * 100).roundToInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClick = onResetZoom)
+                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                    .testTag("reset_zoom_button")
+            )
+            IconButton(
+                onClick = onZoomIn,
+                enabled = currentZoom < CanvasViewportMath.MAX_ZOOM - 0.01f,
+                modifier = Modifier.testTag("zoom_in_button")
+            ) {
+                Icon(Icons.Default.ZoomIn, contentDescription = "拡大")
             }
         }
     }
